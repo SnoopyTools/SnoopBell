@@ -29,7 +29,7 @@ final class LiveSession: ObservableObject {
             case .idle: return "Idle"
             case .connecting: return "Connecting to server…"
             case .waking: return "Waking camera…"
-            case .waitingForVideo: return "Waiting for video…"
+            case .waitingForVideo: return "Waking camera… a sleeping camera can take 10–20 seconds"
             case .streaming: return "Live"
             case .failed(let m): return "Failed: \(m)"
             }
@@ -86,6 +86,7 @@ final class LiveSession: ObservableObject {
     private var heartbeatSeq = 0
     private var gotWakeReply = false
     private var gotFastStreaming = false
+    private var gotPreviewStart = false
     private var currentHost = ""
     private var currentPort: UInt16 = 0
     private var firstHost = ""
@@ -162,6 +163,7 @@ final class LiveSession: ObservableObject {
         renderer.reset()
         gotWakeReply = false
         gotFastStreaming = false
+        gotPreviewStart = false
         redirected = false
         wakeAttempts = 0
         commandIP = nil
@@ -355,9 +357,18 @@ final class LiveSession: ObservableObject {
             if !gotWakeReply {
                 gotWakeReply = true
                 send(["cmd": "devices-state", "udid": appSn])
-                after(1.5) { [weak self] in
-                    guard let self, !self.gotFastStreaming, self.cmd != nil else { return }
-                    self.log("Re-sending wakeup (no fast-streaming yet)")
+                // A sleeping battery camera can take 10–20 s to come up; keep
+                // nudging it (as the vendor app does) until it announces itself.
+                var nudges = 0
+                repeating(every: 4) { [weak self] in
+                    guard let self, self.cmd != nil else { return }
+                    guard !self.gotPreviewStart, !self.gotFastStreaming, self.stats.rtpPackets == 0 else { return }
+                    nudges += 1
+                    if nudges > 12 {
+                        self.fail("Camera didn't wake within about 50 seconds")
+                        return
+                    }
+                    self.log("Camera not up yet; re-sending wakeup (\(nudges))")
                     self.send(["cmd": "wakeup", "udid": self.appSn, "peer": self.device.deviceSn])
                 }
                 repeating(every: 10) { [weak self] in
@@ -368,6 +379,8 @@ final class LiveSession: ObservableObject {
             }
 
         case "preview-start":
+            gotPreviewStart = true
+            log("Camera is awake (\(obj["wakeup_type"] as? String ?? "?"))")
             applySessionParams(obj)
 
         case "fast-streaming":

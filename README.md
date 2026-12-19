@@ -8,10 +8,36 @@ recordings via the `api.v2.gdxp.com` REST API.
   device-only, never synced)
 - List devices on the account
 - Browse recordings by day
-- Download the raw `.ts2` clip (still encrypted) to
-  Files › On My iPhone › SnoopBell › Clips, or copy a 5-minute signed OSS link
+- Download a clip, decrypt it and remux it (no re-encode) to `.mp4`
+  (HEVC + AAC), play it in-app, share/save it; files live in
+  Files › On My iPhone › SnoopBell › Clips
+- Copy a 5-minute signed OSS link
 
-**Not yet:** live view, `.ts2` decryption / playback, thumbnails.
+**Not yet:** live view, thumbnails.
+
+## The .ts2 clip format
+
+A sequence of packets, each a 28-byte little-endian header followed by a
+payload padded to a multiple of 16 bytes:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 2 | magic `D1 1D` |
+| 2 | 1 | type: 5 = video key frame, 1 = video frame, 2 = audio |
+| 3 | 1 | header length (28) |
+| 4 | 4 | timestamp (ms from clip start) |
+| 8 | 4 | payload length before padding |
+| 12 | 2 | `CD AB` |
+| 14 | 2 / 2 | width / height |
+| 18 | 1 | frame rate |
+| 19 | 1 | video codec (2 = HEVC seen) |
+| 20 | 2 | audio sample rate |
+| 22 | 6 | unknown |
+
+Each payload is independently encrypted with **AES-CBC, key = the
+recording's `pk` (UTF-8), IV = the same 16 bytes**. Decrypted video payloads
+are one HEVC access unit in Annex B form; audio payloads are one ADTS AAC
+frame (16 kHz mono seen). See `Sources/Clips/TS2Reader.swift`.
 
 ## Build
 

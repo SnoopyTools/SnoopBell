@@ -1,5 +1,11 @@
 import SwiftUI
 import UIKit
+import AVKit
+
+struct PlayItem: Identifiable {
+    let url: URL
+    var id: URL { url }
+}
 
 struct RecordingsView: View {
     @EnvironmentObject private var model: AppModel
@@ -13,6 +19,7 @@ struct RecordingsView: View {
     @State private var fileRevision = 0          // bump to re-check local files
     @State private var actionError: String?
     @State private var toast: String?
+    @State private var playing: PlayItem?
 
     private static let dayFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -53,7 +60,7 @@ struct RecordingsView: View {
             } header: {
                 Text(recordings.isEmpty ? "Clips" : "\(recordings.count) clips")
             } footer: {
-                Text("Clips are downloaded as raw encrypted .ts2 files to Files › On My iPhone › SnoopBell › Clips. Playback needs .ts2 decryption, which isn't built yet.")
+                Text("Downloaded clips are decrypted into .mp4 (HEVC + AAC) next to the original .ts2 in Files › On My iPhone › SnoopBell › Clips.")
             }
         }
         .navigationTitle(device.displayName)
@@ -70,6 +77,9 @@ struct RecordingsView: View {
                     .transition(.opacity)
             }
         }
+        .sheet(item: $playing) { item in
+            ClipPlayerView(url: item.url)
+        }
         .alert("Something went wrong",
                isPresented: Binding(get: { actionError != nil },
                                     set: { if !$0 { actionError = nil } })) {
@@ -85,7 +95,9 @@ struct RecordingsView: View {
     private func row(_ rec: Recording) -> some View {
         let _ = fileRevision
         let local = ClipFiles.localURL(for: rec)
+        let mp4 = ClipFiles.mp4URL(for: rec)
         let isLocal = ClipFiles.exists(rec)
+        let hasMP4 = FileManager.default.fileExists(atPath: mp4.path)
 
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
@@ -104,8 +116,15 @@ struct RecordingsView: View {
             Spacer()
             if downloading.contains(rec.id) {
                 ProgressView()
+            } else if hasMP4 {
+                Button { playing = PlayItem(url: mp4) } label: {
+                    Image(systemName: "play.circle.fill").font(.title2)
+                }
+                ShareLink(item: mp4) { Image(systemName: "square.and.arrow.up") }
             } else if isLocal {
-                ShareLink(item: local) { Image(systemName: "square.and.arrow.up") }
+                Button { Task { await convert(rec) } } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath.circle")
+                }
             } else {
                 Button { Task { await download(rec) } } label: {
                     Image(systemName: "arrow.down.circle")
@@ -118,9 +137,16 @@ struct RecordingsView: View {
                 Label("Copy Signed Link (5 min)", systemImage: "link")
             }
             if isLocal {
+                Button { Task { await convert(rec) } } label: {
+                    Label("Re-convert to MP4", systemImage: "arrow.triangle.2.circlepath")
+                }
+                ShareLink(item: local) { Label("Share Original .ts2", systemImage: "doc") }
+            }
+            if isLocal {
                 Button(role: .destructive) {
                     try? FileManager.default.removeItem(at: local)
                     try? FileManager.default.removeItem(at: local.appendingPathExtension("json"))
+                    try? FileManager.default.removeItem(at: mp4)
                     fileRevision += 1
                 } label: {
                     Label("Delete Downloaded File", systemImage: "trash")
@@ -172,9 +198,24 @@ struct RecordingsView: View {
                 try? json.write(to: local.appendingPathExtension("json"))
             }
             fileRevision += 1
-            show("Saved \(rec.baseName)")
         } catch {
             actionError = error.localizedDescription
+            return
+        }
+        await convert(rec)
+    }
+
+    private func convert(_ rec: Recording) async {
+        downloading.insert(rec.id)
+        defer { downloading.remove(rec.id) }
+        do {
+            try await TS2Converter.convert(ts2: ClipFiles.localURL(for: rec), pk: rec.pk,
+                                           to: ClipFiles.mp4URL(for: rec))
+            fileRevision += 1
+            show("Ready to play")
+        } catch {
+            fileRevision += 1
+            actionError = "Downloaded, but conversion failed: \(error.localizedDescription)"
         }
     }
 
@@ -199,5 +240,32 @@ struct RecordingsView: View {
     private static func durationText(ms: Int) -> String {
         let total = max(0, ms / 1000)
         return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+struct ClipPlayerView: View {
+    let url: URL
+    @State private var player: AVPlayer?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VideoPlayer(player: player)
+                .ignoresSafeArea(edges: .bottom)
+                .background(Color.black)
+                .navigationTitle(url.deletingPathExtension().lastPathComponent)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) { Button("Done") { dismiss() } }
+                    ToolbarItem(placement: .topBarTrailing) { ShareLink(item: url) }
+                }
+        }
+        .onAppear {
+            try? AVAudioSession.sharedInstance().setCategory(.playback)
+            let p = AVPlayer(url: url)
+            player = p
+            p.play()
+        }
+        .onDisappear { player?.pause() }
     }
 }

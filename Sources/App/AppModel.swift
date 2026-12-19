@@ -100,6 +100,10 @@ enum ClipFiles {
             .appendingPathComponent(rec.baseName)
     }
 
+    static func mp4URL(for rec: Recording) -> URL {
+        localURL(for: rec).deletingPathExtension().appendingPathExtension("mp4")
+    }
+
     static func exists(_ rec: Recording) -> Bool {
         FileManager.default.fileExists(atPath: localURL(for: rec).path)
     }

@@ -87,6 +87,13 @@ final class LiveSession: ObservableObject {
     private var gotWakeReply = false
     private var gotFastStreaming = false
     private var gotPreviewStart = false
+    /// The server reported the camera changing state (e.g. mode 3 → 8 → 2) after our wakeup.
+    private var cameraStirring = false
+    private var lastRtpCount = 0
+    private var stallSeconds = 0
+    private var restarts = 0
+    private var lastClient: AiwitClient?
+    private var lastEmail = ""
     private var currentHost = ""
     private var currentPort: UInt16 = 0
     private var firstHost = ""
@@ -154,16 +161,25 @@ final class LiveSession: ObservableObject {
 
     // MARK: Control
 
-    func start(client: AiwitClient, email: String) async {
-        stop(sendFinish: false)
+    func start(client: AiwitClient, email: String, isRestart: Bool = false) async {
+        if !isRestart { restarts = 0 }
+        stop(sendFinish: isRestart)
+        if isRestart { try? await Task.sleep(nanoseconds: 1_000_000_000) }
         phase = .connecting
         stats = Stats()
-        logLines = []
-        try? Data().write(to: logFile)
+        if !isRestart {
+            logLines = []
+            try? Data().write(to: logFile)
+        }
         renderer.reset()
         gotWakeReply = false
         gotFastStreaming = false
         gotPreviewStart = false
+        cameraStirring = false
+        lastRtpCount = 0
+        stallSeconds = 0
+        lastClient = client
+        lastEmail = email
         redirected = false
         wakeAttempts = 0
         commandIP = nil
@@ -318,6 +334,14 @@ final class LiveSession: ObservableObject {
         if name != "heartbeat" { log("RX \(Self.redact(raw))") }
         let errNo = Self.int(obj["err_no"])
 
+        if (name == "device-state" || name == "device-heartbeat"), gotWakeReply {
+            let st = Self.int(obj["state"]) ?? -1, mode = Self.int(obj["mode"]) ?? -1
+            if !(st == 2 && mode == 3), !cameraStirring {
+                cameraStirring = true
+                log("Camera is starting up (state \(st), mode \(mode))")
+            }
+        }
+
         switch name {
         case "app-login":
             if let devices = obj["devices"] as? [[String: Any]] {
@@ -359,12 +383,15 @@ final class LiveSession: ObservableObject {
                 send(["cmd": "devices-state", "udid": appSn])
                 // A sleeping battery camera can take 10–20 s to come up; keep
                 // nudging it (as the vendor app does) until it announces itself.
+                // Never nudge once the camera is visibly starting: a wakeup that
+                // crosses its start-up restarts the stream and it then stalls.
                 var nudges = 0
-                repeating(every: 4) { [weak self] in
+                repeating(every: 8) { [weak self] in
                     guard let self, self.cmd != nil else { return }
-                    guard !self.gotPreviewStart, !self.gotFastStreaming, self.stats.rtpPackets == 0 else { return }
+                    guard !self.gotPreviewStart, !self.gotFastStreaming, !self.cameraStirring,
+                          self.stats.rtpPackets == 0 else { return }
                     nudges += 1
-                    if nudges > 12 {
+                    if nudges > 6 {
                         self.fail("Camera didn't wake within about 50 seconds")
                         return
                     }
@@ -438,6 +465,7 @@ final class LiveSession: ObservableObject {
             st.decoderError = s.decoderError ?? self.renderer.layerError
             self.stats = st
             if self.isRecording { self.recordedFrames = self.pipeline.recordedFrames }
+            self.checkForStall(rtp: s.rtpPackets)
             if s.framesShown > 0, self.phase == .waitingForVideo { self.phase = .streaming }
         }
     }
@@ -469,6 +497,26 @@ final class LiveSession: ObservableObject {
             if let v = Self.int(dict["led_mode"]) { ledMode = v }
             if let v = Self.int(dict["led_day_night"]) { isNight = v != 0 }
         }
+    }
+
+    /// If video started and then stops for 6 s, start a fresh session (twice at most).
+    private func checkForStall(rtp: Int) {
+        if rtp == 0 || rtp != lastRtpCount {
+            lastRtpCount = rtp
+            stallSeconds = 0
+            return
+        }
+        stallSeconds += 1
+        guard stallSeconds >= 6, let client = lastClient else { return }
+        stallSeconds = 0
+        guard restarts < 2 else {
+            fail("Video stopped and didn't recover")
+            return
+        }
+        restarts += 1
+        log("Video stalled after \(rtp) packets; restarting session (\(restarts)/2)")
+        let email = lastEmail
+        Task { await self.start(client: client, email: email, isRestart: true) }
     }
 
     // MARK: Helpers

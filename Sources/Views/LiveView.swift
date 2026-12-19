@@ -31,6 +31,7 @@ struct LiveView: View {
                 }
 
             controls
+            LightControls(session: session)
             statsGrid
 
             if showLog {
@@ -174,5 +175,49 @@ struct VideoLayerView: UIViewRepresentable {
             hosted?.frame = bounds
             CATransaction.commit()
         }
+    }
+}
+
+private struct LightControls: View {
+    @ObservedObject var session: LiveSession
+
+    private static let levels: [(String, Int)] = [("Off", 0), ("Low", 10), ("Med", 40), ("High", 60)]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: Binding(get: { (session.irLed ?? 0) != 0 },
+                                 set: { session.setIRLed($0) })) {
+                Label("IR night LEDs", systemImage: "moon.stars")
+            }
+            HStack {
+                Label("LED", systemImage: "lightbulb")
+                Spacer()
+                Picker("LED", selection: Binding(get: { nearestLevel(session.ledMode) },
+                                                 set: { session.setLedMode($0) })) {
+                    ForEach(Self.levels, id: \.1) { Text($0.0).tag($0.1) }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 240)
+            }
+            Text(stateLine)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .disabled(!session.cmdReady)
+        .padding(.horizontal)
+        .padding(.bottom, 6)
+    }
+
+    private var stateLine: String {
+        var parts: [String] = []
+        parts.append("Camera reports: IR \(session.irLed.map { $0 != 0 ? "on" : "off" } ?? "?")")
+        parts.append("LED \(session.ledMode.map(String.init) ?? "?")")
+        if let night = session.isNight { parts.append(night ? "night" : "day") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func nearestLevel(_ v: Int?) -> Int {
+        guard let v else { return 0 }
+        return Self.levels.map(\.1).min { abs($0 - v) < abs($1 - v) } ?? 0
     }
 }

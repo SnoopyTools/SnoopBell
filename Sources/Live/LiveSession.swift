@@ -54,6 +54,11 @@ final class LiveSession: ObservableObject {
     @Published private(set) var stats = Stats()
     @Published private(set) var logLines: [String] = []
     @Published var untrustedCert: UntrustedCert?
+    /// Last values the camera reported (nil = not reported yet).
+    @Published private(set) var irLed: Int?
+    @Published private(set) var ledMode: Int?
+    @Published private(set) var isNight: Bool?
+    @Published private(set) var cmdReady = false
 
     let device: Device
     let renderer = LiveVideoRenderer()
@@ -179,6 +184,7 @@ final class LiveSession: ObservableObject {
             cmd?.cancel()
         }
         cmd = nil
+        cmdReady = false
         tasks.forEach { $0.cancel() }
         tasks.removeAll()
         pipeline.stop()
@@ -197,6 +203,7 @@ final class LiveSession: ObservableObject {
     private func handle(_ event: CmdServerConnection.Event) {
         switch event {
         case .ready:
+            cmdReady = true
             log("TLS connected to \(currentHost):\(currentPort)")
             send([
                 "cmd": "app-login",
@@ -238,12 +245,14 @@ final class LiveSession: ObservableObject {
             }
 
         case .closed:
+            cmdReady = false
             log("Command server connection closed")
         }
     }
 
     private func handleMessage(_ obj: [String: Any], raw: String) {
         let name = obj["cmd"] as? String ?? "?"
+        updateLightState(from: obj)
         if name != "heartbeat" { log("RX \(Self.redact(raw))") }
         let errNo = Self.int(obj["err_no"])
 
@@ -356,6 +365,34 @@ final class LiveSession: ObservableObject {
             st.decoderError = s.decoderError ?? self.renderer.layerError
             self.stats = st
             if s.framesShown > 0, self.phase == .waitingForVideo { self.phase = .streaming }
+        }
+    }
+
+    // MARK: Lights
+
+    /// IR night-vision LEDs: 1 = on, 0 = off.
+    func setIRLed(_ on: Bool) {
+        setProperties(["ir_led": on ? 1 : 0])
+        irLed = on ? 1 : 0
+    }
+
+    /// Visible LED: 0 = off; the vendor app uses 10 / 40 / 60 for low / medium / high.
+    func setLedMode(_ value: Int) {
+        setProperties(["led_mode": value])
+        ledMode = value
+    }
+
+    private func setProperties(_ properties: [String: Any]) {
+        guard cmd != nil else { log("Not connected; can't set \(properties)"); return }
+        send(["cmd": "set-property", "udid": appSn, "peer": device.deviceSn, "properties": properties])
+    }
+
+    private func updateLightState(from obj: [String: Any]) {
+        for key in ["properties", "info", "content"] {
+            guard let dict = obj[key] as? [String: Any] else { continue }
+            if let v = Self.int(dict["ir_led"]) { irLed = v }
+            if let v = Self.int(dict["led_mode"]) { ledMode = v }
+            if let v = Self.int(dict["led_day_night"]) { isNight = v != 0 }
         }
     }
 

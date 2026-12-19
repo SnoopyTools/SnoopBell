@@ -422,7 +422,7 @@ final class LiveSession: ObservableObject {
 
     /// Hides the account email in logs that may get shared.
     static func redact(_ s: String) -> String {
-        s.replacingOccurrences(of: #""username"\s*:\s*"[^"]*""#, with: #""username":"…""#,
+        s.replacingOccurrences(of: #""username"\s*:\s*("[^"]*"|\[[^\]]*\])"#, with: #""username":"…""#,
                                options: .regularExpression)
     }
 }
@@ -584,7 +584,8 @@ final class VideoPipeline {
         // Video payload types used by the vendor app; everything else (audio,
         // motion JSON) is ignored for now.
         guard packet.payloadType == 96 || packet.payloadType == 100 else { return }
-        guard let frame = assembler.add(packet) else { return }
+        guard let parts = assembler.add(packet) else { return }
+        let frame = RTPDepacketizer.annexB(parts, payloadType: packet.payloadType)
 
         if capturedFrames < 600, let capture {
             capture.write(frame)

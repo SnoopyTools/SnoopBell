@@ -63,8 +63,8 @@ final class RTPFrameAssembler {
     private(set) var completed = 0
     private(set) var dropped = 0
 
-    /// Returns a complete frame (payloads concatenated) when one finishes.
-    func add(_ p: RTPPacket) -> Data? {
+    /// Returns a complete frame (payloads in sequence order) when one finishes.
+    func add(_ p: RTPPacket) -> [Data]? {
         var entry = pending[p.timestamp] ?? Pending()
         entry.packets[p.sequence] = p.payload
         if p.marker { entry.markerSeq = p.sequence }
@@ -88,7 +88,7 @@ final class RTPFrameAssembler {
             // Something before `first` is still missing (or extra junk); wait.
             return nil
         }
-        var frame = Data()
+        var frame: [Data] = []
         var s = first
         for _ in 0..<count {
             frame.append(entry.packets[s]!)
@@ -97,5 +97,87 @@ final class RTPFrameAssembler {
         pending[p.timestamp] = nil
         completed += 1
         return frame
+    }
+}
+
+/// RTP payload → Annex B depacketizers.
+enum RTPDepacketizer {
+    private static let startCode: [UInt8] = [0, 0, 0, 1]
+
+    /// RFC 7798 (HEVC): single NAL, aggregation packet (type 48),
+    /// fragmentation unit (type 49). Assumes no DONL fields.
+    static func hevc(_ payloads: [Data]) -> Data {
+        var out = Data()
+        for payload in payloads {
+            let b = [UInt8](payload)
+            guard b.count >= 3 else { continue }
+            let type = Int((b[0] >> 1) & 0x3F)
+            switch type {
+            case 48:
+                var i = 2
+                while i + 2 <= b.count {
+                    let size = Int(b[i]) << 8 | Int(b[i + 1])
+                    i += 2
+                    guard size > 0, i + size <= b.count else { break }
+                    out.append(contentsOf: startCode)
+                    out.append(contentsOf: b[i..<(i + size)])
+                    i += size
+                }
+            case 49:
+                let fu = b[2]
+                if fu & 0x80 != 0 {     // start of a fragmented NAL: rebuild its header
+                    let nalType = fu & 0x3F
+                    out.append(contentsOf: startCode)
+                    out.append((b[0] & 0x81) | (nalType << 1))
+                    out.append(b[1])
+                }
+                out.append(contentsOf: b[3...])
+            default:
+                out.append(contentsOf: startCode)
+                out.append(contentsOf: b)
+            }
+        }
+        return out
+    }
+
+    /// RFC 6184 (H.264): single NAL, STAP-A (24), FU-A (28).
+    static func h264(_ payloads: [Data]) -> Data {
+        var out = Data()
+        for payload in payloads {
+            let b = [UInt8](payload)
+            guard b.count >= 2 else { continue }
+            let type = Int(b[0] & 0x1F)
+            switch type {
+            case 24:
+                var i = 1
+                while i + 2 <= b.count {
+                    let size = Int(b[i]) << 8 | Int(b[i + 1])
+                    i += 2
+                    guard size > 0, i + size <= b.count else { break }
+                    out.append(contentsOf: startCode)
+                    out.append(contentsOf: b[i..<(i + size)])
+                    i += size
+                }
+            case 28:
+                let fu = b[1]
+                if fu & 0x80 != 0 {
+                    out.append(contentsOf: startCode)
+                    out.append((b[0] & 0xE0) | (fu & 0x1F))
+                }
+                out.append(contentsOf: b[2...])
+            default:
+                out.append(contentsOf: startCode)
+                out.append(contentsOf: b)
+            }
+        }
+        return out
+    }
+
+    /// Payloads that already carry Annex B start codes are passed through.
+    static func annexB(_ payloads: [Data], payloadType: Int) -> Data {
+        if let first = payloads.first, first.starts(with: [0, 0, 0, 1]) || first.starts(with: [0, 0, 1]) {
+            return payloads.reduce(into: Data()) { $0.append($1) }
+        }
+        return payloadType == 96 ? h264(payloads) : hevc(payloads)
     }
 }

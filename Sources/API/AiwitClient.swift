@@ -138,6 +138,12 @@ actor AiwitClient {
         throw lastError
     }
 
+    /// Detection zones as the vendor app reads them: GET /get_detection_area/{session}/{sn}.
+    func detectionArea(deviceSn: String) async throws -> [String: Any] {
+        guard let sid = sessionId else { throw AiwitError.notSignedIn }
+        return try await getRawJSON(["get_detection_area", sid, deviceSn])
+    }
+
     private func getRawJSON(_ segments: [String]) async throws -> [String: Any] {
         let path = segments.map(Self.pathEncode).joined(separator: "/")
         guard let url = URL(string: "\(Self.base)/\(path)") else { throw AiwitError.badResponse("bad URL") }

@@ -14,6 +14,7 @@ struct CameraSettingsView: View {
     @State private var loading = false
     @State private var draft: [String: Int] = [:]
     @State private var sentNote: String?
+    @State private var zonesRaw: String?
 
     enum Kind {
         case toggle
@@ -95,6 +96,12 @@ struct CameraSettingsView: View {
                 }
                 if let sentNote {
                     Section { Text(sentNote).font(.footnote).foregroundStyle(.secondary) }
+                }
+
+                Section("Detection zones (read-only for now)") {
+                    Text(zonesRaw ?? "Loading…")
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
                 }
 
                 Section("Everything the camera reports") {
@@ -193,6 +200,14 @@ struct CameraSettingsView: View {
             session.log("device_property \(path): \(String(describing: cloud).prefix(400))")
         } catch {
             loadError = error.localizedDescription
+        }
+        do {
+            let z = try await model.client.detectionArea(deviceSn: session.device.deviceSn)
+            let data = try JSONSerialization.data(withJSONObject: z, options: [.prettyPrinted, .sortedKeys])
+            zonesRaw = String(decoding: data, as: UTF8.self)
+            session.log("get_detection_area: \(zonesRaw?.prefix(400) ?? "")")
+        } catch {
+            zonesRaw = "Couldn't read zones: \(error.localizedDescription)"
         }
     }
 

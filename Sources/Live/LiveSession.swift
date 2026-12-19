@@ -71,6 +71,9 @@ final class LiveSession: ObservableObject {
     private var firstHost = ""
     private var redirected = false
     private var wakeAttempts = 0
+    private var firstPort: UInt16 = 0
+    private var serverPorts: [UInt16] = []
+    private var redirectQueue: [(String, UInt16)] = []
 
     private let pipeline: VideoPipeline
 
@@ -116,7 +119,11 @@ final class LiveSession: ObservableObject {
         if let pin = CertPins.pinned(host: server.ip) { log("Pinned certificate for \(server.ip): \(pin.prefix(23))…") }
 
         firstHost = server.ip
-        connect(host: server.ip, port: UInt16(clamping: port))
+        firstPort = UInt16(clamping: port)
+        serverPorts = [server.tlsPort, server.sslPort].filter { $0 > 0 }.map { UInt16(clamping: $0) }
+        if serverPorts.isEmpty { serverPorts = [firstPort] }
+        redirectQueue = []
+        connect(host: server.ip, port: firstPort)
     }
 
     private func connect(host: String, port: UInt16) {
@@ -138,14 +145,27 @@ final class LiveSession: ObservableObject {
     /// account's cameras; move there (same port) before waking.
     private func redirect(to host: String) {
         redirected = true
-        log("Server says our cameras live on \(host); reconnecting there")
+        log("Login reply names command_ip \(host); trying it on ports \(serverPorts.map(String.init).joined(separator: ", "))")
+        redirectQueue = serverPorts.map { (host, $0) }
+        tryNextRedirect()
+    }
+
+    /// Tries the next candidate; when none are left, goes back to the first
+    /// server and wakes the camera there.
+    private func tryNextRedirect() {
         tasks.forEach { $0.cancel() }
         tasks.removeAll()
         let old = cmd
         cmd = nil
         old?.cancel()
         phase = .connecting
-        connect(host: host, port: currentPort)
+        if redirectQueue.isEmpty {
+            log("command_ip unreachable; back to \(firstHost) and waking there")
+            connect(host: firstHost, port: firstPort)
+        } else {
+            let (host, port) = redirectQueue.removeFirst()
+            connect(host: host, port: port)
+        }
     }
 
     func stop(sendFinish: Bool = true) {
@@ -208,8 +228,12 @@ final class LiveSession: ObservableObject {
             fail("Server certificate not trusted")
 
         case .failed(let msg):
-            log("Command server error: \(msg)")
-            if phase != .idle { fail(msg) }
+            log("Command server error (\(currentHost):\(currentPort)): \(msg)")
+            if redirected, currentHost != firstHost, phase == .connecting {
+                tryNextRedirect()
+            } else if phase != .idle {
+                fail(msg)
+            }
 
         case .closed:
             log("Command server connection closed")
@@ -223,6 +247,11 @@ final class LiveSession: ObservableObject {
 
         switch name {
         case "app-login":
+            if let devices = obj["devices"] as? [[String: Any]] {
+                for d in devices {
+                    log("Server reports \(d["udid"] as? String ?? "?"): state=\(Self.int(d["state"]) ?? -1) mode=\(Self.int(d["mode"]) ?? -1)")
+                }
+            }
             if let commandIP = obj["command_ip"] as? String, !commandIP.isEmpty,
                commandIP != currentHost, !redirected {
                 redirect(to: commandIP)
@@ -235,11 +264,12 @@ final class LiveSession: ObservableObject {
         case "wakeup":
             if let errNo, errNo != 0 {
                 wakeAttempts += 1
-                guard wakeAttempts < 10 else {
+                guard wakeAttempts < 20 else {
                     fail("Camera not reachable via \(currentHost) (\(obj["err_txt"] as? String ?? "err_no \(errNo)"))")
                     return
                 }
-                log("wakeup err_no \(errNo); retrying in 3 s (\(wakeAttempts)/9)")
+                log("wakeup err_no \(errNo); retrying in 3 s (\(wakeAttempts)/19)")
+                if wakeAttempts % 5 == 1 { send(["cmd": "devices-state", "udid": appSn]) }
                 after(3) { [weak self] in
                     guard let self, self.cmd != nil, !self.gotWakeReply else { return }
                     self.send(["cmd": "wakeup", "udid": self.appSn, "peer": self.device.deviceSn])

@@ -92,7 +92,7 @@ final class CmdServerConnection {
         }, queue)
 
         let tcp = NWProtocolTCP.Options()
-        tcp.connectionTimeout = 15
+        tcp.connectionTimeout = 8
         let params = NWParameters(tls: tls, tcp: tcp)
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             onEvent?(.failed("bad port \(port)"))

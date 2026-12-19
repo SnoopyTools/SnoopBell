@@ -65,6 +65,9 @@ final class LiveSession: ObservableObject {
     @Published private(set) var irLed: Int?
     @Published private(set) var ledMode: Int?
     @Published private(set) var isNight: Bool?
+    @Published private(set) var battery: Int?
+    @Published private(set) var rssi: Int?
+    @Published private(set) var recordingStarted: Date?
     @Published private(set) var cmdReady = false
     @Published private(set) var boxes: [DetectionBox] = []
     @Published private(set) var boxSpace = CMVideoDimensions(width: 0, height: 0)
@@ -108,9 +111,7 @@ final class LiveSession: ObservableObject {
 
     init(device: Device) {
         self.device = device
-        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Live", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = AppPrefs.liveDir
         logFile = dir.appendingPathComponent("live-log.txt")
         pipeline = VideoPipeline(renderer: renderer, captureDir: dir)
         pipeline.onBoxes = { [weak self] boxes, dims in
@@ -133,6 +134,7 @@ final class LiveSession: ObservableObject {
     func toggleRecording() {
         if isRecording {
             isRecording = false
+            recordingStarted = nil
             pipeline.stopRecording { [weak self] url, error in
                 Task { @MainActor in
                     guard let self else { return }
@@ -154,6 +156,7 @@ final class LiveSession: ObservableObject {
                 .replacingOccurrences(of: "/", with: "-"))
             pipeline.startRecording(to: url)
             isRecording = true
+            recordingStarted = Date()
             recordedFrames = 0
             log("Recording to \(url.lastPathComponent) (starts at next key frame)")
         }
@@ -169,7 +172,7 @@ final class LiveSession: ObservableObject {
         stats = Stats()
         if !isRestart {
             logLines = []
-            try? Data().write(to: logFile)
+            if AppPrefs.debugLog { try? Data().write(to: logFile) }
         }
         renderer.reset()
         gotWakeReply = false
@@ -484,6 +487,16 @@ final class LiveSession: ObservableObject {
         ledMode = value
     }
 
+    /// Like the vendor's settings page: stored by the server and applied now.
+    func saveProperties(_ properties: [String: Any]) {
+        guard cmd != nil else { return }
+        send(["cmd": "save-property", "udid": appSn, "peer": device.deviceSn, "properties": properties])
+        setProperties(properties)
+        reported.merge(properties) { _, new in new }
+        if let v = Self.int(properties["ir_led"]) { irLed = v }
+        if let v = Self.int(properties["led_mode"]) { ledMode = v }
+    }
+
     func setProperties(_ properties: [String: Any]) {
         guard cmd != nil else { log("Not connected; can't set \(properties)"); return }
         send(["cmd": "set-property", "udid": appSn, "peer": device.deviceSn, "properties": properties])
@@ -496,6 +509,8 @@ final class LiveSession: ObservableObject {
             if let v = Self.int(dict["ir_led"]) { irLed = v }
             if let v = Self.int(dict["led_mode"]) { ledMode = v }
             if let v = Self.int(dict["led_day_night"]) { isNight = v != 0 }
+            if let v = Self.int(dict["battery_level"]) { battery = v }
+            if let v = Self.int(dict["rssi"]) { rssi = v }
         }
     }
 
@@ -560,6 +575,12 @@ final class LiveSession: ObservableObject {
         let entry = "\(stamp) \(line)"
         logLines.append(entry)
         if logLines.count > 500 { logLines.removeFirst(logLines.count - 500) }
+        guard AppPrefs.debugLog else { return }
+        if !FileManager.default.fileExists(atPath: logFile.path) {
+            try? FileManager.default.createDirectory(at: logFile.deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: logFile.path, contents: nil)
+        }
         if let h = try? FileHandle(forWritingTo: logFile) {
             h.seekToEndOfFile()
             h.write(Data((entry + "\n").utf8))
@@ -663,9 +684,12 @@ final class VideoPipeline {
             }
             log("UDP video socket local port \(v.localPort)" + (speak.map { ", speak socket \($0.localPort)" } ?? ""))
 
-            let path = captureDir.appendingPathComponent("capture-\(Int(Date().timeIntervalSince1970)).bin")
-            FileManager.default.createFile(atPath: path.path, contents: nil)
-            capture = try? FileHandle(forWritingTo: path)
+            if AppPrefs.debugLog {
+                try? FileManager.default.createDirectory(at: captureDir, withIntermediateDirectories: true)
+                let path = captureDir.appendingPathComponent("capture-\(Int(Date().timeIntervalSince1970)).bin")
+                FileManager.default.createFile(atPath: path.path, contents: nil)
+                capture = try? FileHandle(forWritingTo: path)
+            }
 
             running = true
             sendSync()

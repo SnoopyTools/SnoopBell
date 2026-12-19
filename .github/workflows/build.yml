@@ -41,6 +41,15 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/SnoopBell.app Payload/
           zip -qry SnoopBell.ipa Payload
 
+      - name: Publish build errors on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          { echo "Build ${{ github.run_number }} failed at ${{ github.sha }}"; echo '```'; grep -E "error:|BUILD FAILED" build.log | head -60; echo '```'; } > errors.md || true
+          gh release delete build-errors --yes --cleanup-tag -R ${{ github.repository }} || true
+          gh release create build-errors -R ${{ github.repository }} --title "Last build errors" --notes-file errors.md --prerelease --target ${{ github.sha }} || true
+
       - name: Upload build log on failure
         if: failure()
         uses: actions/upload-artifact@v4

@@ -20,13 +20,17 @@ struct RootView: View {
         Group {
             switch model.phase {
             case .starting:
-                ProgressView("Signing in…")
+                VStack(spacing: 14) {
+                    Image(systemName: "video.doorbell.fill").font(.system(size: 44)).foregroundStyle(Theme.accent)
+                    ProgressView()
+                }
             case .signedOut:
                 LoginView()
             case .signedIn:
                 DeviceListView()
             }
         }
+        .tint(Theme.accent)
         .task { await model.start() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await model.autoSaveNewClips() } }

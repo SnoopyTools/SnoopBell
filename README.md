@@ -13,7 +13,25 @@ recordings via the `api.v2.gdxp.com` REST API.
   Files › On My iPhone › SnoopBell › Clips
 - Copy a 5-minute signed OSS link
 
-**Not yet:** live view, thumbnails.
+- **Live view (experimental)**: command-server wake-up, UDP relay, RTP
+  decryption and hardware HEVC/H.264 decode, with an on-screen log you can share
+
+**Not yet:** live audio, two-way talk, thumbnails.
+
+## Live view protocol (as implemented)
+
+1. TLS to `cmd_servers[0]` (`tls_port`) from the `list_v2` config. Normal
+   certificate validation; if iOS rejects the certificate the app shows its
+   SHA-256 and you can pin exactly that certificate for that host.
+2. Bare JSON objects back to back: `app-login` (signed `k = "0" + md5(salt + udid + cmd)`),
+   `heartbeat` every 20 s, `preview-finish` then `wakeup` for the camera.
+3. The `wakeup` reply carries the session `pk`, relay `ip`, `video_port`,
+   `speak_port`; `fast-streaming` follows once the camera streams. `ping` every 10 s.
+4. UDP to `ip:video_port`: `0x90` + 11 zero bytes + XOR-wrapped JSON `sync`
+   every 2 s; `rdsession-heartbeat` to `speak_port` every second.
+5. Video arrives as RTP (payload type 96/100). The SSRC field holds the
+   plaintext length (little-endian); the payload is AES-CBC with key = IV = `pk`.
+   Packets sharing a timestamp form a frame; the marker bit ends it.
 
 ## The .ts2 clip format
 

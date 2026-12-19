@@ -37,6 +37,7 @@ actor AiwitClient {
 
     private(set) var sessionId: String?
     private(set) var uid: Int?
+    private(set) var config: ConnectionConfig?
     private var credentials: (email: String, password: String)?
     private var ossTokens: [Int: OSSToken] = [:]
 
@@ -93,6 +94,7 @@ actor AiwitClient {
             guard env.resultCode == 0, let content = env.content else {
                 throw AiwitError.api(env.resultCode, env.msg)
             }
+            if let cfg = content.config { self.config = cfg }
             return content.list
         }
     }

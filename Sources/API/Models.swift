@@ -70,13 +70,47 @@ struct LoginContent: Decodable {
 
 struct DeviceListContent: Decodable {
     let list: [Device]
+    let config: ConnectionConfig?
 
-    private enum CodingKeys: String, CodingKey { case list }
+    private enum CodingKeys: String, CodingKey { case list, config }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         list = (try? c.decodeIfPresent([Device].self, forKey: .list)) ?? []
-        // "config" (P2P/cmd servers) is ignored: live view is out of scope.
+        config = (try? c.decodeIfPresent(ConnectionConfig.self, forKey: .config)) ?? nil
+    }
+}
+
+/// Server map returned alongside the device list (used for live view).
+struct ConnectionConfig: Decodable, Sendable {
+    let cmdServers: [ServerAddress]
+
+    private enum CodingKeys: String, CodingKey { case cmdServers = "cmd_servers" }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cmdServers = (try? c.decodeIfPresent([ServerAddress].self, forKey: .cmdServers)) ?? []
+    }
+}
+
+struct ServerAddress: Decodable, Sendable {
+    let ip: String
+    let port: Int
+    let sslPort: Int
+    let tlsPort: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case ip, port
+        case sslPort = "ssl_port"
+        case tlsPort = "tls_port"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ip = c.lossyString(.ip) ?? ""
+        port = c.lossyInt(.port) ?? 0
+        sslPort = c.lossyInt(.sslPort) ?? 0
+        tlsPort = c.lossyInt(.tlsPort) ?? 0
     }
 }
 

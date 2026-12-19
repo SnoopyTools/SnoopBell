@@ -65,6 +65,15 @@ struct RecordingsView: View {
         }
         .navigationTitle(device.displayName)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    LiveView(device: device)
+                } label: {
+                    Label("Live", systemImage: "video.fill")
+                }
+            }
+        }
         .task(id: dayKey) { await load() }
         .refreshable { await load() }
         .overlay(alignment: .bottom) {

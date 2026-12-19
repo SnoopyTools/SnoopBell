@@ -53,6 +53,9 @@ final class CmdServerConnection {
 
     let host: String
     let port: UInt16
+    /// An extra exact fingerprint to accept (the one the user pinned for the
+    /// vendor server that redirected us here).
+    let alsoAccept: String?
     var onEvent: ((Event) -> Void)?
 
     private let queue = DispatchQueue(label: "snoopbell.cmd")
@@ -61,14 +64,16 @@ final class CmdServerConnection {
     private var untrustedFingerprint: String?
     private var finished = false
 
-    init(host: String, port: UInt16) {
+    init(host: String, port: UInt16, alsoAccept: String? = nil) {
         self.host = host
         self.port = port
+        self.alsoAccept = alsoAccept
     }
 
     func start() {
         let tls = NWProtocolTLS.Options()
         let host = self.host
+        let alsoAccept = self.alsoAccept
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { [weak self] _, secTrust, complete in
             let trust = sec_trust_copy_ref(secTrust).takeRetainedValue()
             var error: CFError?
@@ -77,7 +82,8 @@ final class CmdServerConnection {
                 return
             }
             let fingerprint = CertPins.leafSHA256(trust)
-            if let fingerprint, CertPins.pinned(host: host) == fingerprint {
+            if let fingerprint,
+               CertPins.pinned(host: host) == fingerprint || alsoAccept == fingerprint {
                 complete(true)          // exactly the certificate the user pinned
                 return
             }

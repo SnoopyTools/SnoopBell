@@ -66,6 +66,11 @@ final class LiveSession: ObservableObject {
     private var heartbeatSeq = 0
     private var gotWakeReply = false
     private var gotFastStreaming = false
+    private var currentHost = ""
+    private var currentPort: UInt16 = 0
+    private var firstHost = ""
+    private var redirected = false
+    private var wakeAttempts = 0
 
     private let pipeline: VideoPipeline
 
@@ -89,6 +94,8 @@ final class LiveSession: ObservableObject {
         renderer.reset()
         gotWakeReply = false
         gotFastStreaming = false
+        redirected = false
+        wakeAttempts = 0
 
         appSn = client.appSn
         username = email
@@ -108,12 +115,37 @@ final class LiveSession: ObservableObject {
         log("Command server \(server.ip): tls_port=\(server.tlsPort) ssl_port=\(server.sslPort) port=\(server.port) → using \(port)")
         if let pin = CertPins.pinned(host: server.ip) { log("Pinned certificate for \(server.ip): \(pin.prefix(23))…") }
 
-        let conn = CmdServerConnection(host: server.ip, port: UInt16(clamping: port))
-        conn.onEvent = { [weak self] event in
-            Task { @MainActor in self?.handle(event) }
+        firstHost = server.ip
+        connect(host: server.ip, port: UInt16(clamping: port))
+    }
+
+    private func connect(host: String, port: UInt16) {
+        currentHost = host
+        currentPort = port
+        let alsoAccept = host == firstHost ? nil : CertPins.pinned(host: firstHost)
+        let conn = CmdServerConnection(host: host, port: port, alsoAccept: alsoAccept)
+        conn.onEvent = { [weak self, weak conn] event in
+            Task { @MainActor in
+                guard let self, let conn, self.cmd === conn else { return }   // ignore old connections
+                self.handle(event)
+            }
         }
         cmd = conn
         conn.start()
+    }
+
+    /// The login reply's `command_ip` names the server that holds this
+    /// account's cameras; move there (same port) before waking.
+    private func redirect(to host: String) {
+        redirected = true
+        log("Server says our cameras live on \(host); reconnecting there")
+        tasks.forEach { $0.cancel() }
+        tasks.removeAll()
+        let old = cmd
+        cmd = nil
+        old?.cancel()
+        phase = .connecting
+        connect(host: host, port: currentPort)
     }
 
     func stop(sendFinish: Bool = true) {
@@ -143,7 +175,7 @@ final class LiveSession: ObservableObject {
     private func handle(_ event: CmdServerConnection.Event) {
         switch event {
         case .ready:
-            log("TLS connected")
+            log("TLS connected to \(currentHost):\(currentPort)")
             send([
                 "cmd": "app-login",
                 "udid": appSn,
@@ -191,7 +223,10 @@ final class LiveSession: ObservableObject {
 
         switch name {
         case "app-login":
-            if errNo == nil || errNo == 0 {
+            if let commandIP = obj["command_ip"] as? String, !commandIP.isEmpty,
+               commandIP != currentHost, !redirected {
+                redirect(to: commandIP)
+            } else if errNo == nil || errNo == 0 {
                 beginWake()
             } else {
                 fail("app-login rejected (err_no \(errNo ?? -1))")
@@ -199,7 +234,16 @@ final class LiveSession: ObservableObject {
 
         case "wakeup":
             if let errNo, errNo != 0 {
-                log("wakeup err_no \(errNo)")
+                wakeAttempts += 1
+                guard wakeAttempts < 10 else {
+                    fail("Camera not reachable via \(currentHost) (\(obj["err_txt"] as? String ?? "err_no \(errNo)"))")
+                    return
+                }
+                log("wakeup err_no \(errNo); retrying in 3 s (\(wakeAttempts)/9)")
+                after(3) { [weak self] in
+                    guard let self, self.cmd != nil, !self.gotWakeReply else { return }
+                    self.send(["cmd": "wakeup", "udid": self.appSn, "peer": self.device.deviceSn])
+                }
                 return
             }
             applySessionParams(obj)

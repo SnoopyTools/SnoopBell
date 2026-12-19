@@ -120,6 +120,7 @@ struct RecordingsView: View {
             if isLocal {
                 Button(role: .destructive) {
                     try? FileManager.default.removeItem(at: local)
+                    try? FileManager.default.removeItem(at: local.appendingPathExtension("json"))
                     fileRevision += 1
                 } label: {
                     Label("Delete Downloaded File", systemImage: "trash")
@@ -159,7 +160,17 @@ struct RecordingsView: View {
         downloading.insert(rec.id)
         defer { downloading.remove(rec.id) }
         do {
-            _ = try await model.client.download(rec, device: device, to: ClipFiles.localURL(for: rec))
+            let local = try await model.client.download(rec, device: device, to: ClipFiles.localURL(for: rec))
+            // Sidecar with the clip's metadata (incl. pk, needed for .ts2 decryption work).
+            let meta: [String: Any] = [
+                "deviceSn": rec.deviceSn, "deviceName": rec.deviceName, "fileName": rec.fileName,
+                "ossFromId": rec.ossFromId, "length": rec.length, "type": rec.type,
+                "duration": rec.duration, "pk": rec.pk, "bucket": rec.bucket,
+                "endpoint": rec.endpoint, "time": rec.time,
+            ]
+            if let json = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]) {
+                try? json.write(to: local.appendingPathExtension("json"))
+            }
             fileRevision += 1
             show("Saved \(rec.baseName)")
         } catch {

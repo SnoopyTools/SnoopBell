@@ -144,6 +144,48 @@ actor AiwitClient {
         return try await getRawJSON(["get_detection_area", sid, deviceSn])
     }
 
+    /// Read-only firmware lookups the vendor app makes. Each result is the raw
+    /// reply text (or the error). `/device_apply_upgrade_cloud`, which starts
+    /// an update, is deliberately never called.
+    func firmwareLookups(deviceSn: String, firmware: String?, mcu: String?) async -> [(title: String, path: String, reply: String)] {
+        guard let sid = sessionId else { return [("Not signed in", "", "")] }
+        var calls: [(String, [String])] = [
+            ("Camera version check", ["device_select_version", deviceSn]),
+            ("Update check", ["ota_upgrade_v2", sid, deviceSn]),
+            ("Update status", ["ota_get_state", deviceSn]),
+            ("Update history", ["log_show_ota_list", deviceSn]),
+        ]
+        if let firmware, let mcu, !firmware.isEmpty, !mcu.isEmpty {
+            calls.insert(("MCU version check", ["device_update_version", sid, deviceSn, mcu, firmware]), at: 1)
+        }
+        var out: [(String, String, String)] = []
+        for (title, segments) in calls {
+            let shown = "/" + segments.map { $0 == sid ? "<session>" : $0 }.joined(separator: "/")
+            do {
+                let text = try await getRawText(segments)
+                out.append((title, shown, text))
+            } catch {
+                out.append((title, shown, "Error: \(error.localizedDescription)"))
+            }
+        }
+        return out
+    }
+
+    private func getRawText(_ segments: [String]) async throws -> String {
+        let path = segments.map(Self.pathEncode).joined(separator: "/")
+        guard let url = URL(string: "\(Self.base)/\(path)") else { throw AiwitError.badResponse("bad URL") }
+        var req = URLRequest(url: url)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let (data, response) = try await session.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        var text = String(decoding: data.prefix(20_000), as: UTF8.self)
+        if let obj = try? JSONSerialization.jsonObject(with: data),
+           let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
+            text = String(decoding: pretty, as: UTF8.self)
+        }
+        return status == 200 ? text : "HTTP \(status)\n\(text)"
+    }
+
     private func getRawJSON(_ segments: [String]) async throws -> [String: Any] {
         let path = segments.map(Self.pathEncode).joined(separator: "/")
         guard let url = URL(string: "\(Self.base)/\(path)") else { throw AiwitError.badResponse("bad URL") }

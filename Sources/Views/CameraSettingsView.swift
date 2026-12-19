@@ -73,6 +73,22 @@ struct CameraSettingsView: View {
                     Label("Doorbell", systemImage: "bell")
                 }
 
+                Section {
+                    NavigationLink {
+                        FirmwareInfoView(device: device,
+                                         firmware: (value("firmware_ver") as? String) ?? device.firmwareVersion.nonEmpty,
+                                         mcu: value("mcu_ver") as? String)
+                    } label: {
+                        LabeledContent {
+                            Text((value("firmware_ver") as? String) ?? device.firmwareVersion.nonEmpty ?? "")
+                        } label: {
+                            Label("Firmware info", systemImage: "cpu")
+                        }
+                    }
+                } header: {
+                    Label("About this camera", systemImage: "info.circle")
+                }
+
                 if model.debugLog { debugSections }
             }
             .navigationTitle(device.displayName)

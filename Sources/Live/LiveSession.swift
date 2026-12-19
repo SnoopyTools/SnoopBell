@@ -74,6 +74,7 @@ final class LiveSession: ObservableObject {
     private var firstPort: UInt16 = 0
     private var serverPorts: [UInt16] = []
     private var redirectQueue: [(String, UInt16)] = []
+    private var commandIP: String?
 
     private let pipeline: VideoPipeline
 
@@ -99,6 +100,7 @@ final class LiveSession: ObservableObject {
         gotFastStreaming = false
         redirected = false
         wakeAttempts = 0
+        commandIP = nil
 
         appSn = client.appSn
         username = email
@@ -252,10 +254,10 @@ final class LiveSession: ObservableObject {
                     log("Server reports \(d["udid"] as? String ?? "?"): state=\(Self.int(d["state"]) ?? -1) mode=\(Self.int(d["mode"]) ?? -1)")
                 }
             }
-            if let commandIP = obj["command_ip"] as? String, !commandIP.isEmpty,
-               commandIP != currentHost, !redirected {
-                redirect(to: commandIP)
-            } else if errNo == nil || errNo == 0 {
+            if let ip = obj["command_ip"] as? String, !ip.isEmpty, ip != currentHost {
+                commandIP = ip   // only used if waking fails here
+            }
+            if errNo == nil || errNo == 0 {
                 beginWake()
             } else {
                 fail("app-login rejected (err_no \(errNo ?? -1))")
@@ -264,6 +266,10 @@ final class LiveSession: ObservableObject {
         case "wakeup":
             if let errNo, errNo != 0 {
                 wakeAttempts += 1
+                if wakeAttempts == 4, !redirected, let ip = commandIP {
+                    redirect(to: ip)
+                    return
+                }
                 guard wakeAttempts < 20 else {
                     fail("Camera not reachable via \(currentHost) (\(obj["err_txt"] as? String ?? "err_no \(errNo)"))")
                     return

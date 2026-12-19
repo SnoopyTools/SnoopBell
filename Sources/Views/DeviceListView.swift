@@ -10,6 +10,10 @@ struct DeviceListView: View {
                 if let err = model.errorMessage {
                     Text(err).foregroundStyle(.red).font(.footnote)
                 }
+                if model.autoSave, let status = model.autoSaveStatus {
+                    Label(status, systemImage: "arrow.down.circle")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 if model.devices.isEmpty {
                     Text(model.isBusy ? "Loading…" : "No devices on this account.")
                         .foregroundStyle(.secondary)
@@ -27,7 +31,12 @@ struct DeviceListView: View {
             .refreshable { await model.refreshDevices() }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Sign Out") { confirmSignOut = true }
+                    Menu {
+                        Toggle("Auto-save new clips", isOn: $model.autoSave)
+                        Button("Sign Out", role: .destructive) { confirmSignOut = true }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
                 }
             }
             .confirmationDialog("Sign out and remove the saved login from the Keychain?",

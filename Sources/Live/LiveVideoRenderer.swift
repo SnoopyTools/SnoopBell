@@ -16,7 +16,20 @@ final class LiveVideoRenderer {
     private(set) var framesSkipped = 0
     private(set) var lastError: String?
 
-    private var format: CMVideoFormatDescription?
+    private(set) var format: CMVideoFormatDescription?
+
+    /// Video size from the current parameter sets (zero until known).
+    var dimensions: CMVideoDimensions {
+        format.map { CMVideoFormatDescriptionGetDimensions($0) } ?? CMVideoDimensions(width: 0, height: 0)
+    }
+
+    /// A frame ready for display/recording: length-prefixed NALs + format.
+    struct Prepared {
+        let body: Data
+        let isKeyFrame: Bool
+        let format: CMVideoFormatDescription
+    }
+    private(set) var lastPrepared: Prepared?
     private var vps: Data?, sps: Data?, pps: Data?
 
     init() {
@@ -34,6 +47,7 @@ final class LiveVideoRenderer {
         guard let codec else { framesSkipped += 1; return false }
 
         var changed = false
+        var isKey = false
         var body = Data()
         for nal in nals {
             guard let h = nal.first else { continue }
@@ -44,6 +58,7 @@ final class LiveVideoRenderer {
                 case 33: if sps != nal { sps = nal; changed = true }; continue
                 case 34: if pps != nal { pps = nal; changed = true }; continue
                 case 35: continue   // access unit delimiter
+                case 16...21: isKey = true
                 default: break
                 }
             case .h264:
@@ -51,6 +66,7 @@ final class LiveVideoRenderer {
                 case 7: if sps != nal { sps = nal; changed = true }; continue
                 case 8: if pps != nal { pps = nal; changed = true }; continue
                 case 9: continue
+                case 5: isKey = true
                 default: break
                 }
             }
@@ -66,7 +82,8 @@ final class LiveVideoRenderer {
                 lastError = error.localizedDescription
             }
         }
-        guard let format, !body.isEmpty else { framesSkipped += 1; return false }
+        guard let format, !body.isEmpty else { framesSkipped += 1; lastPrepared = nil; return false }
+        lastPrepared = Prepared(body: body, isKeyFrame: isKey, format: format)
 
         do {
             let sample = try makeSample(body, format: format)

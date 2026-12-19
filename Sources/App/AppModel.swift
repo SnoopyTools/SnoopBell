@@ -10,6 +10,14 @@ final class AppModel: ObservableObject {
     @Published var email: String = ""
     @Published var errorMessage: String?
     @Published var isBusy = false
+    @Published var autoSave: Bool = UserDefaults.standard.bool(forKey: "autoSaveClips") {
+        didSet {
+            UserDefaults.standard.set(autoSave, forKey: "autoSaveClips")
+            if autoSave { Task { await autoSaveNewClips() } }
+        }
+    }
+    @Published private(set) var autoSaveStatus: String?
+    private var autoSaving = false
 
     let credentials = CredentialStore()
     let client: AiwitClient
@@ -74,6 +82,43 @@ final class AppModel: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
         }
+        if autoSave { await autoSaveNewClips() }
+    }
+
+    /// Downloads and converts any of today's and yesterday's clips that aren't
+    /// on the phone yet. Runs while the app is open (iOS doesn't let a
+    /// sideloaded app do this reliably in the background).
+    func autoSaveNewClips() async {
+        guard autoSave, !autoSaving, phase == .signedIn else { return }
+        autoSaving = true
+        defer { autoSaving = false }
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd"
+        let days = [Date(), Date().addingTimeInterval(-86_400)].map { f.string(from: $0) }
+        var saved = 0, failed = 0
+        for device in devices {
+            for day in days {
+                guard let recs = try? await client.listRecordings(deviceSn: device.deviceSn, day: day) else { continue }
+                for rec in recs where !FileManager.default.fileExists(atPath: ClipFiles.mp4URL(for: rec).path) {
+                    autoSaveStatus = "Saving \(rec.baseName)…"
+                    do {
+                        let local = ClipFiles.localURL(for: rec)
+                        if !FileManager.default.fileExists(atPath: local.path) {
+                            _ = try await client.download(rec, device: device, to: local)
+                            ClipFiles.writeSidecar(rec)
+                        }
+                        try await TS2Converter.convert(ts2: local, pk: rec.pk, to: ClipFiles.mp4URL(for: rec))
+                        saved += 1
+                    } catch {
+                        failed += 1
+                    }
+                }
+            }
+        }
+        autoSaveStatus = saved + failed == 0 ? "All clips saved" :
+            "Saved \(saved) new clip\(saved == 1 ? "" : "s")" + (failed > 0 ? ", \(failed) failed" : "")
     }
 
     func signOut() async {
@@ -102,6 +147,18 @@ enum ClipFiles {
 
     static func mp4URL(for rec: Recording) -> URL {
         localURL(for: rec).deletingPathExtension().appendingPathExtension("mp4")
+    }
+
+    static func writeSidecar(_ rec: Recording) {
+        let meta: [String: Any] = [
+            "deviceSn": rec.deviceSn, "deviceName": rec.deviceName, "fileName": rec.fileName,
+            "ossFromId": rec.ossFromId, "length": rec.length, "type": rec.type,
+            "duration": rec.duration, "pk": rec.pk, "bucket": rec.bucket,
+            "endpoint": rec.endpoint, "time": rec.time,
+        ]
+        if let json = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]) {
+            try? json.write(to: localURL(for: rec).appendingPathExtension("json"))
+        }
     }
 
     static func exists(_ rec: Recording) -> Bool {

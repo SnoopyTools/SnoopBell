@@ -1,5 +1,12 @@
 import Foundation
 import SwiftUI
+import CoreMedia
+
+struct DetectionBox: Identifiable {
+    let id = UUID()
+    let x, y, w, h: Double
+    let confidence: Double
+}
 
 /// Drives one live-view session:
 ///
@@ -59,6 +66,14 @@ final class LiveSession: ObservableObject {
     @Published private(set) var ledMode: Int?
     @Published private(set) var isNight: Bool?
     @Published private(set) var cmdReady = false
+    @Published private(set) var boxes: [DetectionBox] = []
+    @Published private(set) var boxSpace = CMVideoDimensions(width: 0, height: 0)
+    @Published private(set) var isRecording = false
+    @Published private(set) var recordedFrames = 0
+    @Published var lastRecording: URL?
+    /// Every property the camera has reported over the command server.
+    @Published private(set) var reported: [String: Any] = [:]
+    private var boxClearTask: Task<Void, Never>?
 
     let device: Device
     let renderer = LiveVideoRenderer()
@@ -90,6 +105,50 @@ final class LiveSession: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         logFile = dir.appendingPathComponent("live-log.txt")
         pipeline = VideoPipeline(renderer: renderer, captureDir: dir)
+        pipeline.onBoxes = { [weak self] boxes, dims in
+            Task { @MainActor in self?.showBoxes(boxes, dims) }
+        }
+    }
+
+    private func showBoxes(_ b: [DetectionBox], _ dims: CMVideoDimensions) {
+        boxes = b
+        boxSpace = dims
+        boxClearTask?.cancel()
+        boxClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if !Task.isCancelled { self?.boxes = [] }
+        }
+    }
+
+    // MARK: Recording
+
+    func toggleRecording() {
+        if isRecording {
+            isRecording = false
+            pipeline.stopRecording { [weak self] url, error in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let url {
+                        self.lastRecording = url
+                        self.log("Saved recording \(url.lastPathComponent)")
+                    } else {
+                        self.log("Recording not saved: \(error ?? "unknown error")")
+                    }
+                }
+            }
+        } else {
+            let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("Recordings", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let f = DateFormatter()
+            f.dateFormat = "yyyyMMdd-HHmmss"
+            let url = dir.appendingPathComponent("\(device.displayName)-\(f.string(from: Date())).mp4"
+                .replacingOccurrences(of: "/", with: "-"))
+            pipeline.startRecording(to: url)
+            isRecording = true
+            recordedFrames = 0
+            log("Recording to \(url.lastPathComponent) (starts at next key frame)")
+        }
     }
 
     // MARK: Control
@@ -176,6 +235,7 @@ final class LiveSession: ObservableObject {
     }
 
     func stop(sendFinish: Bool = true) {
+        if isRecording { toggleRecording() }
         if sendFinish, let cmd, phase != .idle {
             send(["cmd": "preview-finish", "udid": appSn, "peer": device.deviceSn])
             let c = cmd
@@ -364,6 +424,7 @@ final class LiveSession: ObservableObject {
             st.payloadTypes = s.payloadTypes
             st.decoderError = s.decoderError ?? self.renderer.layerError
             self.stats = st
+            if self.isRecording { self.recordedFrames = self.pipeline.recordedFrames }
             if s.framesShown > 0, self.phase == .waitingForVideo { self.phase = .streaming }
         }
     }
@@ -382,7 +443,7 @@ final class LiveSession: ObservableObject {
         ledMode = value
     }
 
-    private func setProperties(_ properties: [String: Any]) {
+    func setProperties(_ properties: [String: Any]) {
         guard cmd != nil else { log("Not connected; can't set \(properties)"); return }
         send(["cmd": "set-property", "udid": appSn, "peer": device.deviceSn, "properties": properties])
     }
@@ -390,6 +451,7 @@ final class LiveSession: ObservableObject {
     private func updateLightState(from obj: [String: Any]) {
         for key in ["properties", "info", "content"] {
             guard let dict = obj[key] as? [String: Any] else { continue }
+            if key == "properties" { reported.merge(dict) { _, new in new } }
             if let v = Self.int(dict["ir_led"]) { irLed = v }
             if let v = Self.int(dict["led_mode"]) { ledMode = v }
             if let v = Self.int(dict["led_day_night"]) { isNight = v != 0 }
@@ -491,6 +553,11 @@ final class VideoPipeline {
     private var capturedFrames = 0
     private var tick = 0
     private var running = false
+    private var recorder: LiveRecorder?
+    private var boxPackets = 0
+
+    /// Called on the pipeline queue with detection boxes (pt 95 nn_info).
+    var onBoxes: (([DetectionBox], CMVideoDimensions) -> Void)?
 
     init(renderer: LiveVideoRenderer, captureDir: URL) {
         self.renderer = renderer
@@ -552,6 +619,7 @@ final class VideoPipeline {
 
     func stop() {
         queue.async {
+            if let r = self.recorder { self.recorder = nil; r.finish { _, _ in } }
             self.timer?.cancel(); self.timer = nil
             self.video?.close(); self.video = nil
             self.speak?.close(); self.speak = nil
@@ -618,8 +686,11 @@ final class VideoPipeline {
             log?("RTP pt=\(packet.payloadType) m=\(packet.marker ? 1 : 0) seq=\(packet.sequence) ts=\(packet.timestamp) flags=\(packet.flags) len=\(packet.payload.count) plain=\(Self.hex(packet.payload.prefix(16)))")
         }
 
-        // Video payload types used by the vendor app; everything else (audio,
-        // motion JSON) is ignored for now.
+        if packet.payloadType == 95 {
+            handleDetection(packet.payload)
+            return
+        }
+        // Video payload types used by the vendor app; audio is ignored for now.
         guard packet.payloadType == 96 || packet.payloadType == 100 else { return }
         guard let parts = assembler.add(packet) else { return }
         let frame = RTPDepacketizer.annexB(parts, payloadType: packet.payloadType)
@@ -630,12 +701,62 @@ final class VideoPipeline {
         }
         let shownBefore = renderer.framesEnqueued
         renderer.handle(frame: frame)
+        if let recorder, let prepared = renderer.lastPrepared {
+            recorder.append(prepared, timestampMs: Int64(packet.timestamp))
+        }
         if shownBefore == 0, renderer.framesEnqueued == 1 {
             log?("First frame shown (\(renderer.codec?.rawValue ?? "?"), \(frame.count) bytes)")
         } else if renderer.framesEnqueued == 0, assembler.completed <= 3 {
             log?("Frame \(assembler.completed) (\(frame.count)B) not shown yet: \(Self.hex(frame.prefix(12))) \(renderer.lastError ?? "")")
         }
     }
+
+    // MARK: Detection boxes (payload type 95)
+
+    private func handleDetection(_ payload: Data) {
+        boxPackets += 1
+        var obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+        if obj == nil {
+            let text = String(decoding: payload, as: UTF8.self).replacingOccurrences(of: "\\\"", with: "'")
+            obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+        }
+        if boxPackets <= 5 {
+            log?("Detection pt95 #\(boxPackets): \(String(decoding: payload.prefix(300), as: UTF8.self))")
+        }
+        guard let info = obj?["nn_info"] as? [String: Any] else { return }
+        var boxes: [DetectionBox] = []
+        if let roi = info["roi"] as? [[String: Any]] {
+            for r in roi {
+                guard let x = Self.num(r["x"]), let y = Self.num(r["y"]),
+                      let w = Self.num(r["w"]), let h = Self.num(r["h"]) else { continue }
+                boxes.append(DetectionBox(x: x, y: y, w: w, h: h, confidence: Self.num(r["conf"]) ?? 0))
+            }
+        }
+        onBoxes?(boxes, renderer.dimensions)
+    }
+
+    private static func num(_ any: Any?) -> Double? {
+        if let d = any as? Double { return d }
+        if let i = any as? Int { return Double(i) }
+        if let s = any as? String { return Double(s) }
+        return nil
+    }
+
+    // MARK: Recording
+
+    func startRecording(to url: URL) {
+        queue.async { self.recorder = LiveRecorder(url: url) }
+    }
+
+    func stopRecording(_ done: @escaping (URL?, String?) -> Void) {
+        queue.async {
+            guard let r = self.recorder else { done(nil, "Not recording"); return }
+            self.recorder = nil
+            r.finish(done)
+        }
+    }
+
+    var recordedFrames: Int { queue.sync { recorder?.frames ?? 0 } }
 
     private func handleSpeakDatagram(_ data: Data) {
         if data.first == 0x90, let text = Self.unwrap(data) {

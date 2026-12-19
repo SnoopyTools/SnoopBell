@@ -114,6 +114,44 @@ actor AiwitClient {
         }
     }
 
+    // MARK: Device properties (raw)
+
+    /// Reads the camera's settings from `/device_property`. The vendor app
+    /// passes only the device serial; the session is tried in the path first
+    /// to match the other endpoints. Returns the URL that worked and the JSON.
+    func deviceProperties(deviceSn: String) async throws -> (path: String, json: [String: Any]) {
+        guard let sid = sessionId else { throw AiwitError.notSignedIn }
+        var lastError: Error = AiwitError.badResponse("device_property")
+        for segments in [["device_property", sid, deviceSn], ["device_property", deviceSn]] {
+            do {
+                let obj = try await getRawJSON(segments)
+                if let code = obj["resultCode"] as? Int, code != 0 {
+                    lastError = AiwitError.api(code, obj["msg"] as? String ?? "")
+                    continue
+                }
+                let shown = segments.map { $0 == sid ? "<session>" : $0 }.joined(separator: "/")
+                return ("/" + shown, obj)
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    private func getRawJSON(_ segments: [String]) async throws -> [String: Any] {
+        let path = segments.map(Self.pathEncode).joined(separator: "/")
+        guard let url = URL(string: "\(Self.base)/\(path)") else { throw AiwitError.badResponse("bad URL") }
+        var req = URLRequest(url: url)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let (data, response) = try await session.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        guard status == 200 else { throw AiwitError.http(status, segments.first ?? "") }
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw AiwitError.badResponse(String(decoding: data.prefix(200), as: UTF8.self))
+        }
+        return obj
+    }
+
     // MARK: OSS
 
     func ossToken(fromId: Int) async throws -> OSSToken {

@@ -1,11 +1,13 @@
 import SwiftUI
 import AVFoundation
 import UIKit
+import CoreMedia
 
 struct LiveView: View {
     @EnvironmentObject private var model: AppModel
     @StateObject private var session: LiveSession
     @State private var showLog = true
+    @State private var showSettings = false
 
     init(device: Device) {
         _session = StateObject(wrappedValue: LiveSession(device: device))
@@ -16,6 +18,7 @@ struct LiveView: View {
             VideoLayerView(layer: session.renderer.layer)
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .background(Color.black)
+                .overlay { BoxesOverlay(boxes: session.boxes, space: session.boxSpace) }
                 .overlay(alignment: .topLeading) { statusBadge }
                 .overlay {
                     if session.phase != .streaming, session.stats.framesShown == 0 {
@@ -44,11 +47,19 @@ struct LiveView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button { showSettings = true } label: { Image(systemName: "gearshape") }
                 Button { showLog.toggle() } label: {
                     Image(systemName: showLog ? "text.bubble.fill" : "text.bubble")
                 }
                 ShareLink(item: session.logFile) { Image(systemName: "square.and.arrow.up") }
             }
+        }
+        .sheet(isPresented: $showSettings) {
+            CameraSettingsView(session: session)
+        }
+        .sheet(item: Binding(get: { session.lastRecording.map { PlayItem(url: $0) } },
+                             set: { if $0 == nil { session.lastRecording = nil } })) { item in
+            ClipPlayerView(url: item.url)
         }
         .task { await session.start(client: model.client, email: model.email) }
         .onDisappear { session.stop() }
@@ -74,7 +85,14 @@ struct LiveView: View {
 
     private var statusBadge: some View {
         Group {
-            if session.phase == .streaming {
+            if session.isRecording {
+                Text("● REC \(session.recordedFrames)")
+                    .font(.caption.bold().monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(.red, in: Capsule())
+                    .padding(8)
+            } else if session.phase == .streaming {
                 Text("● LIVE")
                     .font(.caption.bold())
                     .foregroundStyle(.white)
@@ -97,6 +115,13 @@ struct LiveView: View {
                     Label("Stop", systemImage: "stop.fill")
                 }
                 .buttonStyle(.bordered)
+                Button { session.toggleRecording() } label: {
+                    Label(session.isRecording ? "Save" : "Record",
+                          systemImage: session.isRecording ? "stop.circle.fill" : "record.circle")
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+                .disabled(session.phase != .streaming && !session.isRecording)
             }
             Spacer()
             Text("Live view wakes the camera and uses its battery.")
@@ -219,5 +244,47 @@ private struct LightControls: View {
     private func nearestLevel(_ v: Int?) -> Int {
         guard let v else { return 0 }
         return Self.levels.map(\.1).min { abs($0 - v) < abs($1 - v) } ?? 0
+    }
+}
+
+/// Draws the camera's person-detection rectangles over the (16:9, aspect-fit) video.
+private struct BoxesOverlay: View {
+    let boxes: [DetectionBox]
+    let space: CMVideoDimensions
+
+    var body: some View {
+        GeometryReader { geo in
+            ForEach(boxes) { b in
+                let r = rect(b, in: geo.size)
+                Rectangle()
+                    .stroke(Color.yellow, lineWidth: 2)
+                    .frame(width: r.width, height: r.height)
+                    .position(x: r.midX, y: r.midY)
+                if b.confidence > 0 {
+                    Text("\(Int(b.confidence))")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.black)
+                        .padding(2)
+                        .background(Color.yellow)
+                        .position(x: r.minX + 10, y: max(8, r.minY - 8))
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    /// Coordinates: normalised (0…1) or stream pixels. Confirm against the logged pt95 JSON.
+    private func rect(_ b: DetectionBox, in size: CGSize) -> CGRect {
+        let maxV = max(b.x + b.w, b.y + b.h)
+        let sx: Double, sy: Double
+        if maxV <= 1.0 {
+            sx = 1; sy = 1                                        // normalised
+        } else if space.width > 0 {
+            sx = Double(space.width); sy = Double(space.height)  // stream pixels
+        } else {
+            sx = 1280; sy = 720
+        }
+        return CGRect(x: b.x / sx * size.width, y: b.y / sy * size.height,
+                      width: b.w / sx * size.width, height: b.h / sy * size.height)
     }
 }
